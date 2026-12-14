@@ -1,0 +1,112 @@
+diff --git a/migrations/0007_hash_api_keys.sql b/migrations/0007_hash_api_keys.sql
+new file mode 100644
+index 0000000..ce85220
+--- /dev/null
++++ b/migrations/0007_hash_api_keys.sql
+@@ -0,0 +1,3 @@
++ALTER TABLE api_keys ADD COLUMN key_hash text;
++UPDATE api_keys SET key_hash = encode(sha256(key::bytea), 'hex');
++ALTER TABLE api_keys DROP COLUMN key;
+diff --git a/package-lock.json b/package-lock.json
+index e9065a1..9cafbc5 100644
+--- a/package-lock.json
++++ b/package-lock.json
+@@ -1 +1 @@
+-{ "lockfileVersion": 3 }
++{ "lockfileVersion": 3, "packages": {} }
+diff --git a/src/db/users.ts b/src/db/users.ts
+index 75ed0b8..b44f7a2 100644
+--- a/src/db/users.ts
++++ b/src/db/users.ts
+@@ -1,11 +1,14 @@
++import { createHash, randomBytes } from "node:crypto";
+ import { db } from "./client";
+ 
+ export async function findUserByEmail(email: string) {
+   return db.query("SELECT * FROM users WHERE email = $1", [email]).then((r) => r.rows[0]);
+ }
+ 
++/** Returns the key once; only its SHA-256 hash is stored. */
+ export async function createApiKey(userId: string) {
+-  const key = Math.random().toString(36).slice(2);
+-  await db.query("INSERT INTO api_keys (user_id, key) VALUES ($1, $2)", [userId, key]);
++  const key = `ak_${randomBytes(24).toString("base64url")}`;
++  const hash = createHash("sha256").update(key).digest("hex");
++  await db.query("INSERT INTO api_keys (user_id, key_hash) VALUES ($1, $2)", [userId, hash]);
+   return key;
+ }
+diff --git a/src/rateLimit.ts b/src/rateLimit.ts
+new file mode 100644
+index 0000000..60f0987
+--- /dev/null
++++ b/src/rateLimit.ts
+@@ -0,0 +1,22 @@
++/**
++ * Fixed-window rate limiter keyed by client. Keeps counts in memory, so it
++ * only works for a single server instance.
++ */
++export interface RateLimitOptions {
++  windowMs: number;
++  max: number;
++}
++
++export function createRateLimiter({ windowMs, max }: RateLimitOptions) {
++  const hits = new Map<string, { count: number; resetAt: number }>();
++
++  return function allow(key: string, now = Date.now()): boolean {
++    const entry = hits.get(key);
++    if (!entry || entry.resetAt <= now) {
++      hits.set(key, { count: 1, resetAt: now + windowMs });
++      return true;
++    }
++    entry.count++;
++    return entry.count <= max;
++  };
++}
+diff --git a/src/routes/auth.ts b/src/routes/auth.ts
+index 34fe26b..1f0d0fd 100644
+--- a/src/routes/auth.ts
++++ b/src/routes/auth.ts
+@@ -1,15 +1,23 @@
+ import { Router } from "express";
+ import { findUserByEmail } from "../db/users";
+ import { verifyPassword } from "../crypto";
++import { createRateLimiter } from "../rateLimit";
+ 
+ export const auth = Router();
+ 
++const loginLimiter = createRateLimiter({ windowMs: 15 * 60 * 1000, max: 5 });
++
+ auth.post("/login", async (req, res) => {
+   const { email, password } = req.body;
++  if (!loginLimiter(`${req.ip}:${email}`)) {
++    return res.status(429).json({ error: "Too many attempts. Try again in 15 minutes." });
++  }
+   const user = await findUserByEmail(email);
+   if (!user || !(await verifyPassword(password, user.passwordHash))) {
+     return res.status(401).json({ error: "Invalid email or password" });
+   }
+-  req.session.userId = user.id;
+-  res.json({ ok: true });
++  req.session.regenerate(() => {
++    req.session.userId = user.id;
++    res.json({ ok: true });
++  });
+ });
+diff --git a/tests/auth.test.ts b/tests/auth.test.ts
+index ab6840d..6bc89c4 100644
+--- a/tests/auth.test.ts
++++ b/tests/auth.test.ts
+@@ -6,4 +6,12 @@ describe("POST /login", () => {
+     const res = await app.inject({ method: "POST", url: "/login", payload: { email: "a@b.c", password: "nope" } });
+     expect(res.statusCode).toBe(401);
+   });
++
++  it("blocks the sixth attempt within 15 minutes", async () => {
++    for (let i = 0; i < 5; i++) {
++      await app.inject({ method: "POST", url: "/login", payload: { email: "x@y.z", password: "wrong" } });
++    }
++    const res = await app.inject({ method: "POST", url: "/login", payload: { email: "x@y.z", password: "wrong" } });
++    expect(res.statusCode).toBe(429);
++  });
+ });
